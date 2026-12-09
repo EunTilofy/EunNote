@@ -47,7 +47,21 @@ GPU hosts can install the monitoring and cooperative filler commands with
 `gpu-tools/install.sh`. See `gpu-tools/README.md` for node discovery, reporting,
 `ggpu`, and `gpu-filler` usage.
 
-## Production services
+## Domain deployment on pacw
+
+The domain deployment targets `https://note.euntilofy.top/` on Aliyun, reached
+through the user's `ssh pacw` session. Nginx connects directly to the loopback
+gateway; no new FRP proxy is needed. The Git checkout is
+`/srv/eunnote/current`, maintained by `litrehinn` using the existing GitHub SSH
+command from TodoBoard. A separate `eunnote` account runs the services.
+Public paths here omit the `/eunnote` prefix; GPU reports go to
+`https://note.euntilofy.top/notion/api/gpu/report`. The IP deployment and
+certificate instructions below describe the original 243 host.
+
+See [`deploy/pacw/README.md`](deploy/pacw/README.md) for the systemd and Nginx
+templates, credential locations, migration checks, backups and maintenance.
+
+## Legacy IP deployment on 243
 
 Public access is `https://123.59.6.243/eunnote/`, without an explicit port. Nginx serves
 HTTPS on 443 and redirects HTTP on 80; port 80 also serves the ACME certificate
@@ -76,9 +90,9 @@ The deployment script rotates both application access keys, requests a trusted
 IP certificate, installs the reverse proxy and backend port filter, and enables
 the certificate renewal timer. Re-running it rotates access keys again and
 restarts the website. Certificate issuance needs public access to port 80.
-Optional network proxy settings for Certbot belong in root-owned
-`/etc/eunnote/certbot-network.env`, not in Git. Certificates and private keys
-remain in `/etc/letsencrypt` and never enter the repository.
+Certbot connects directly to the certificate authority, independently of shell
+or legacy proxy settings. Certificates and private keys remain in
+`/etc/letsencrypt` and never enter the repository.
 
 ## Access and credentials
 
@@ -100,10 +114,29 @@ services. GPU reporters must use the HTTPS endpoint
 `clipboard/data/gpu-monitor-token`; the previous GPU token is revoked during
 deployment. Reporting on 242–245 stays paused until explicitly re-enabled.
 
-The renewal timer checks short-lived IP certificates every six hours and
-reloads Nginx after renewal. Check its status with
-`systemctl status eunnote-cert-renew.timer`. Website hardening does not replace
-host recovery or revocation of previously exposed SSH keys.
+The renewal timer checks short-lived IP certificates every hour. Failed checks
+retry after five minutes, up to four attempts per hour. Every successful run
+validates and reloads Nginx, then checks the certificate actually served on port
+443: its trusted chain, public IP identity, and at least 24 hours of remaining
+validity. Failures remain visible in the service status and journal.
+
+To repair an existing installation and renew immediately, run:
+
+```bash
+sudo bash ~/EunNote/deploy/repair-cert-renewal.sh 123.59.6.243
+```
+
+The repair backs up the old renewal units and installs the updated renewal
+service, timer, and certificate check. Application keys, GPU reporting tokens,
+and saved data are preserved. Inspect renewal with:
+
+```bash
+systemctl status eunnote-cert-renew.timer eunnote-cert-renew.service
+sudo journalctl -u eunnote-cert-renew.service -n 50 --no-pager
+```
+
+Website hardening does not replace host recovery or revocation of previously
+exposed SSH keys.
 
 ## Copilot quota monitor
 

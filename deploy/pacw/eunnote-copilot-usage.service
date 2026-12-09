@@ -1,0 +1,32 @@
+[Unit]
+Description=Refresh EunNote Copilot premium quotas
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=eunnote
+Group=eunnote
+WorkingDirectory=/srv/eunnote/current
+ExecStart=/usr/bin/python3 /srv/eunnote/current/copilot-usage/usage.py --refresh --quiet --migration-config /etc/eunnote/credentials/copilot-minghuisong.json --copilot-config /etc/eunnote/credentials/copilot-current.json --cache /srv/eunnote/current/clipboard/data/copilot/usage.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+TimeoutStartSec=100
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/eunnote/current/clipboard/data/copilot
+ReadOnlyPaths=/etc/eunnote/credentials
+InaccessiblePaths=/run/user
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=128M
+TasksMax=16

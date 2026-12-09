@@ -1,0 +1,41 @@
+[Unit]
+Description=EunNote authenticated gateway
+After=network.target eunnote-shuji.service
+Wants=eunnote-shuji.service
+
+[Service]
+Type=simple
+User=eunnote
+Group=eunnote
+WorkingDirectory=/srv/eunnote/current/clipboard
+ExecStart=/opt/eunnote-node/bin/node /srv/eunnote/current/clipboard/server.mjs
+EnvironmentFile=/etc/eunnote/site.env
+Environment=HOST=127.0.0.1
+Environment=PORT=6357
+Environment=SHUJI_PORT=6358
+Environment=BEHIND_PROXY=1
+Environment=CLIPBOARD_STATE_DIR=/srv/eunnote/current/clipboard/data
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/eunnote/current/clipboard/data
+InaccessiblePaths=/etc/eunnote/credentials /run/user
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+TasksMax=128
+LimitNOFILE=8192
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
