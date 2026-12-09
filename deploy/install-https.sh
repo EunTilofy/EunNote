@@ -13,6 +13,7 @@ PROJECT_ROOT=$(dirname "$DEPLOY_ROOT")
 install -d -m 0755 /var/lib/eunnote-acme /usr/local/lib/eunnote /etc/eunnote
 install -m 0755 "$DEPLOY_ROOT/restrict-web-ports.sh" /usr/local/lib/eunnote/restrict-web-ports
 install -m 0755 "$DEPLOY_ROOT/reload-nginx.sh" /usr/local/lib/eunnote/reload-nginx
+install -m 0755 "$DEPLOY_ROOT/check-certificate.py" /usr/local/lib/eunnote/check-certificate.py
 
 # Serve only the ACME challenge before the certificate is available.
 cat > /etc/nginx/sites-available/eunnote <<EOF
@@ -43,7 +44,9 @@ config.write_text(text)
 PY
 nginx -t
 nginx -s reload
-/opt/eunnote-certbot/bin/certbot certonly --non-interactive --agree-tos --register-unsafely-without-email \
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY \
+  -u http_proxy -u https_proxy -u all_proxy -u no_proxy \
+  /opt/eunnote-certbot/bin/certbot certonly --non-interactive --agree-tos --register-unsafely-without-email \
   --webroot --webroot-path /var/lib/eunnote-acme --preferred-profile shortlived \
   --ip-address "$SERVER_ADDRESS" --cert-name "$SERVER_ADDRESS" --keep-until-expiring
 

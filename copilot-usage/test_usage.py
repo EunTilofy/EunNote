@@ -68,6 +68,22 @@ class UsageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 usage.normalize(self.payload(), 'migration', 'first')
 
+    def test_cli_comment_headers_preserve_credentials_urls_and_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            config = {'lastLoggedInUser': {'host': 'https://github.com', 'login': 'account'},
+                      'authTokens': {'https://github.com:account:github': {'token': 'private-test-token'}},
+                      'trustedFolders': ['https://example.invalid/path//folder']}
+            for prefix in ('', '\ufeff'):
+                with self.subTest(bom=bool(prefix)):
+                    path.write_text(prefix + '// User settings belong in settings.json.\n'
+                                    '  // This file is managed automatically.\n' + json.dumps(config, indent=2),
+                                    encoding='utf-8')
+                    before = path.read_bytes()
+                    for account_id in ('migration', 'copilot'):
+                        self.assertEqual(usage.credentials(account_id, path, path), ('private-test-token', 'account'))
+                    self.assertEqual(before, path.read_bytes())
+
     def test_failure_preserves_last_good_usage_without_secrets_or_body(self):
         with tempfile.TemporaryDirectory() as directory:
             token = Path(directory) / 'config.json'
@@ -111,6 +127,49 @@ class UsageTests(unittest.TestCase):
         self.assertIn('\033[48;2;', band)
         self.assertNotIn('█', band)
         self.assertNotIn('#', band)
+
+    def test_quota_always_ignores_proxy_environment(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(self.payload()).encode()
+        opener = MagicMock()
+        opener.open.return_value = response
+        with patch.dict(usage.os.environ, {'HTTPS_PROXY': 'http://127.0.0.1:1', 'https_proxy': 'http://127.0.0.1:1'}, clear=True), \
+                patch.object(usage.urllib.request, 'build_opener', return_value=opener) as build:
+            self.assertEqual(usage.github_usage('private-test-token')['login'], 'account')
+        self.assertEqual(build.call_count, 1)
+        self.assertEqual(build.call_args.args[0].proxies, {})
+        self.assertIsInstance(build.call_args.args[1], usage.NoRedirects)
+        self.assertIsNone(build.call_args.args[1].redirect_request(None, None, 302, '', {}, 'https://other.invalid'))
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, 'https://api.github.com/copilot_internal/user')
+        self.assertEqual(request.host, 'api.github.com')
+        self.assertEqual(request.get_header('Authorization'), 'token private-test-token')
+
+    def test_auth_rate_limit_and_redirect_errors_do_not_switch_routes(self):
+        for code in (401, 403, 429, 302):
+            with self.subTest(code=code):
+                opener = MagicMock()
+                opener.open.side_effect = urllib.error.HTTPError(usage.ENDPOINT, code, 'error', {}, None)
+                with patch.object(usage.urllib.request, 'getproxies', return_value={'https': 'http://127.0.0.1:17890'}), \
+                        patch.object(usage.urllib.request, 'build_opener', return_value=opener) as build, \
+                        patch.object(usage.time, 'sleep') as sleep:
+                    with self.assertRaises(urllib.error.HTTPError):
+                        usage.github_usage('private-test-token')
+                self.assertEqual(build.call_count, 1)
+                self.assertEqual(opener.open.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_server_errors_retry_existing_route(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(self.payload()).encode()
+        opener = MagicMock()
+        opener.open.side_effect = [urllib.error.HTTPError(usage.ENDPOINT, 503, 'unavailable', {}, None), response]
+        with patch.object(usage.urllib.request, 'getproxies', return_value={'https': 'http://127.0.0.1:17890'}), \
+                patch.object(usage.urllib.request, 'build_opener', return_value=opener) as build, \
+                patch.object(usage.time, 'sleep'):
+            self.assertEqual(usage.github_usage('private-test-token')['login'], 'account')
+        self.assertEqual(build.call_count, 1)
+        self.assertEqual(opener.open.call_count, 2)
 
 
 if __name__ == '__main__':

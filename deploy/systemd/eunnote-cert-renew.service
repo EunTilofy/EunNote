@@ -2,11 +2,19 @@
 Description=Renew EunNote HTTPS certificate
 After=network-online.target nginx.service
 Wants=network-online.target
+StartLimitIntervalSec=1h
+StartLimitBurst=4
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/etc/eunnote/certbot-network.env
-ExecStart=/opt/eunnote-certbot/bin/certbot renew --quiet --deploy-hook /usr/local/lib/eunnote/reload-nginx
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+ExecStart=/opt/eunnote-certbot/bin/certbot renew --non-interactive
+ExecStartPost=/usr/sbin/nginx -t
+ExecStartPost=/usr/local/lib/eunnote/reload-nginx
+ExecStartPost=/usr/bin/python3 /usr/local/lib/eunnote/check-certificate.py SERVER_ADDRESS --connect-host 127.0.0.1 --min-valid-hours 24
+Restart=on-failure
+RestartSec=5min
+TimeoutStartSec=5min
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

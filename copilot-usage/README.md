@@ -11,7 +11,9 @@ and migration archive are not needed. This is an internal GitHub API and can
 change; missing quota data is shown as unavailable rather than zero usage.
 
 Both credential files use the Copilot JSON authentication structure with
-`lastLoggedInUser` and `authTokens`. Their directories must be mode 0700 and
+`lastLoggedInUser` and `authTokens`. The collector accepts the `//` comment
+lines written by Copilot CLI without modifying either credential file.
+Their directories must be mode 0700 and
 files mode 0600. The first account was moved without changing its existing
 token; no credential rotation or revocation is performed. Use
 `--migration-config PATH` or `--copilot-config PATH` to override a config path.
@@ -37,7 +39,11 @@ The cache is written atomically with mode 0600 at
 reset dates, timestamps and safe error messages only. On a failed refresh the
 last successful result and its original timestamp are preserved. Transient
 connection failures and upstream HTTP 5xx errors are retried up to three times
-with bounded timeouts and backoff; authentication failures are not retried. The frontend
+with bounded timeouts and backoff. Quota requests always connect directly to
+the GitHub HTTPS endpoint, ignoring shell and service proxy environment variables.
+TLS certificate verification and redirect blocking remain
+enabled, and the total attempt limit stays at three. Authentication and rate-limit
+responses do not trigger retries. The frontend
 shows each account’s last successful report as a relative age and an exact local
 date/time (with UTC in the tooltip). These ages update even between reports.
 Failed refreshes or results older than 7 minutes are marked as delayed; a failed
@@ -48,8 +54,8 @@ attempt never replaces the last successful report time.
 Create `~/EunNote/clipboard/data/copilot` as `zzx` with mode 0700. Install
 `deploy/systemd/eunnote-copilot-usage.{service,timer}` into `/etc/systemd/system`,
 then enable the timer and run the service once. The system service runs as `zzx`
-with filesystem restrictions and no capabilities. Optional outbound proxy
-settings belong in root-owned `/etc/eunnote/copilot-usage-network.env` (0600).
+with filesystem restrictions and no capabilities. The collector ignores any
+legacy proxy settings in `/etc/eunnote/copilot-usage-network.env`.
 
 ```bash
 sudo systemctl daemon-reload

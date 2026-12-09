@@ -67,14 +67,17 @@ class NoRedirects(urllib.request.HTTPRedirectHandler):
 def github_usage(token):
     if not isinstance(token, str) or not token.strip() or '\n' in token.strip() or '\r' in token:
         raise ValueError('invalid_credential')
-    request = urllib.request.Request(ENDPOINT, headers={
+    headers = {
         'Authorization': 'token ' + token.strip(),
         'User-Agent': 'GitHubCopilotChat/0.44.2',
         'X-GitHub-Api-Version': '2025-04-01',
         'Accept': 'application/json',
-    })
-    opener = urllib.request.build_opener(NoRedirects())
+    }
+    # Quota collection goes directly to GitHub, independent of shell/service proxies.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirects())
     for attempt in range(3):
+        # Keep each attempt independent, including any urllib request state.
+        request = urllib.request.Request(ENDPOINT, headers=headers)
         try:
             with opener.open(request, timeout=15) as response:
                 raw = response.read(1024 * 1024 + 1)
@@ -92,7 +95,11 @@ def github_usage(token):
 
 def credentials(account_id, migration_config, copilot_config):
     config_path = migration_config if account_id == 'migration' else copilot_config
-    config = json.loads(config_path.read_text())
+    # Copilot CLI writes // comment lines into its managed config.json.
+    config = json.loads('\n'.join(
+        line for line in config_path.read_text(encoding='utf-8-sig').splitlines()
+        if not line.lstrip().startswith('//')
+    ))
     user = config.get('lastLoggedInUser') or {}
     host = user.get('host', '').rstrip('/')
     login = user.get('login')
