@@ -1,56 +1,22 @@
 /* global io */
 'use strict';
-const sitePath = window.eunNotePath || (path => path);
 
-const $ = (selector) => document.querySelector(selector);
-const $$ = (selector) => [...document.querySelectorAll(selector)];
-const functionKey = window.eunNoteSession ? 'session' : new URLSearchParams(location.hash.slice(1)).get('key') || '';
-const savedPairToken = localStorage.getItem('shuji:pair-token') || '';
-const socket = io({
-  path: sitePath('/shuji/socket.io'),
-  auth: { functionKey, pairToken: savedPairToken }
-});
-socket.on('connect_error', async () => {
-  if (!window.eunNoteSession) return;
-  try {
-    const response = await fetch(sitePath('/auth/session'), { cache: 'no-store' });
-    if (response.status === 401) location.replace(`${sitePath('/auth/')}?next=${encodeURIComponent(sitePath('/shuji/'))}`);
-  } catch {}
-});
+const $ = selector => document.querySelector(selector);
+const $$ = selector => [...document.querySelectorAll(selector)];
+const gamePath = new URL('.', location.href).pathname;
+const PAGE_SIZE = 12;
 const state = {
-  mode: 'solo', room: null, selectedResultPlayer: null,
-  privateMode: false, pair: null, slot: null, selectedHistory: null, historyDetail: null,
-  profileAvatar: '', duel: null, timer: null
+  mode: 'solo', user: null, room: null, activeRoom: null, selectedResultPlayer: null,
+  selectedHistory: null, historyDetail: null, historyOffset: 0, historyRequest: 0,
+  profileAvatar: '', timer: null, sending: false, leaving: false
 };
-
-function showFunctionHome() {
-  if (!functionKey) return;
-  const destination = new URL(location.href);
-  destination.pathname = sitePath('/');
-  destination.search = '';
-  destination.hash = functionKey === 'session' ? '' : `key=${encodeURIComponent(functionKey)}`;
-  $('#functionHome').href = destination.href;
-  $('#functionHome').classList.remove('hidden');
-}
-
-async function revealFunctionHome() {
-  if (!functionKey) return;
-  try {
-    const response = await fetch(sitePath('/shuji/api/function-access'), { headers: functionKey === 'session' ? {} : { Authorization: `Bearer ${functionKey}` }, cache: 'no-store' });
-    if (!response.ok) return;
-    showFunctionHome();
-  } catch {}
-}
-
-revealFunctionHome();
-
+let socket;
 const elements = {
   home: $('#homeView'), game: $('#gameView'), lobby: $('#lobbyView'), play: $('#playView'),
   results: $('#resultsView'), startForm: $('#startForm'), startButton: $('#startButton'),
-  name: $('#nameInput'), code: $('#codeInput'), targets: $('#targetInput'), length: $('#lengthInput'),
+  code: $('#codeInput'), targets: $('#targetInput'), length: $('#lengthInput'),
   rounds: $('#roundInput'), targetValue: $('#targetValue'), lengthValue: $('#lengthValue'),
-  roundValue: $('#roundValue'), roundPreview: $('#roundPreview'),
-  duelCancel: $('#duelCancelButton'), duelDot: $('#duelDot'), elapsed: $('#elapsedTime'),
+  roundValue: $('#roundValue'), roundPreview: $('#roundPreview'), elapsed: $('#elapsedTime'),
   roomLabel: $('#roomLabel'), roundNow: $('#roundNow'), roundLimit: $('#roundLimit'),
   solvedNow: $('#solvedNow'), targetCount: $('#targetCount'), lobbyPlayers: $('#lobbyPlayerList'),
   lobbyCount: $('#lobbyCount'), copyCode: $('#copyCode'), begin: $('#beginButton'),
@@ -58,29 +24,39 @@ const elements = {
   guessForm: $('#guessForm'), guessInput: $('#guessInput'), guessLength: $('#guessLength'),
   resultTabs: $('#resultTabs'), resultBoards: $('#resultBoards'), answers: $('#answers'),
   dialog: $('#infoDialog'), dialogContent: $('#dialogContent'), toast: $('#toast'),
-  pairClaim: $('#pairClaimView'), claimName: $('#claimNameInput'),
-  leftHistoryPanel: $('#leftHistoryPanel'), rightHistoryPanel: $('#rightHistoryPanel'),
-  leftHistory: $('#leftHistoryList'), rightHistory: $('#rightHistoryList'),
   historyDialog: $('#historyDialog'), historyStrategy: $('#historyStrategy'),
   historyBoards: $('#historyBoards'), historyAnswers: $('#historyAnswers'),
   profileDialog: $('#profileDialog'), avatarPicker: $('#avatarPicker'),
   avatarInput: $('#avatarInput'), profileName: $('#profileNameInput'), saveProfile: $('#saveProfileButton')
 };
+function setConnectionNotice(message) {
+  $('#connectionNotice').textContent = message;
+  $('#connectionNotice').classList.toggle('hidden', !message);
+}
+
+function showToast(message, error = false) {
+  const target = document.querySelector('dialog[open]') || $('#game-shell');
+  if (elements.toast.parentElement !== target) target.appendChild(elements.toast);
+  elements.toast.textContent = message;
+  elements.toast.className = `toast show${error ? ' error' : ''}`;
+  clearTimeout(showToast.timer);
+  showToast.timer = setTimeout(() => { elements.toast.className = 'toast'; }, 2900);
+}
+
+function applyProfile(user) {
+  state.user = user;
+  $('#profileName').textContent = user.name;
+  $('#profileUsername').textContent = `@${user.username}`;
+  fillAvatar($('#profileAvatar'), user);
+}
 
 function calculateRoundLimit(targetCount, length) {
   return Math.min(30, Math.max(4, targetCount + Math.ceil(Math.log2(length)) + 6));
 }
 
-function showToast(message, error = false) {
-  elements.toast.textContent = message;
-  elements.toast.className = `toast show${error ? ' error' : ''}`;
-  clearTimeout(showToast.timer);
-  showToast.timer = setTimeout(() => { elements.toast.className = 'toast'; }, 2400);
-}
-
 function request(event, payload) {
   return new Promise((resolve, reject) => {
-    if (!socket.connected) {
+    if (!socket?.connected) {
       reject(new Error('连接正在恢复，请稍后再试'));
       return;
     }
@@ -93,25 +69,6 @@ function request(event, payload) {
       else reject(new Error(response?.error || '网络连接失败'));
     });
   });
-}
-
-async function loadFixedIdentity() {
-  try {
-    const response = await request('identity:get', {});
-    if (!response.name) return;
-    elements.name.value = response.name;
-    $('#fixedIdentityName').textContent = response.name;
-    $('#identityField').classList.add('hidden');
-    $('#fixedIdentity').classList.remove('hidden');
-  } catch {
-    // The editable field remains available if identity lookup is temporarily unavailable.
-  }
-}
-
-function escapeHtml(value) {
-  const node = document.createElement('span');
-  node.textContent = value;
-  return node.innerHTML;
 }
 
 function initials(person) {
@@ -137,8 +94,10 @@ function avatarNode(person, className = 'player-avatar') {
   return avatar;
 }
 
-function sideName(side) {
-  return side === 'left' ? '左边' : '右边';
+function historyMode(record) {
+  if (record.mode === 'solo') return '独自挑战';
+  if (record.mode === 'pair') return '双人对战';
+  return record.playerCount ? `${record.playerCount} 人竞赛` : '多人竞赛';
 }
 
 function formatHistoryTime(value) {
@@ -147,140 +106,83 @@ function formatHistoryTime(value) {
   }).format(new Date(value));
 }
 
-function applyPairIdentity() {
-  if (!state.slot || !state.pair?.slots?.[state.slot]) return;
-  const slot = state.pair.slots[state.slot];
-  elements.name.value = slot.name;
-  $('#fixedIdentity').querySelector('span').textContent = '我的位置';
-  $('#fixedIdentityName').textContent = `${sideName(state.slot)} · ${slot.name}`;
-  $('#identityField').classList.add('hidden');
-  $('#fixedIdentity').classList.remove('hidden');
-}
-
-function updateClaimOptions(pair) {
-  for (const side of ['left', 'right']) {
-    const slot = pair.slots[side];
-    $(`#claim${side === 'left' ? 'Left' : 'Right'}Label`).textContent = slot
-      ? `进入${sideName(side)}`
-      : `认领${sideName(side)}`;
-    $(`#claim${side === 'left' ? 'Left' : 'Right'}Hint`).textContent = slot
-      ? `已认领 · ${slot.name}`
-      : '还没有人认领';
-  }
-}
-
-function renderHistoryList(side) {
-  const container = side === 'left' ? elements.leftHistory : elements.rightHistory;
-  const records = state.pair?.histories?.[side] || [];
-  container.replaceChildren();
-  if (!records.length) {
-    const empty = document.createElement('p');
-    empty.className = 'history-empty';
-    empty.textContent = state.pair?.slots?.[side] ? '还没有留下对局记录' : '认领后，对局会出现在这里';
-    container.appendChild(empty);
-    return;
-  }
-
-  records.forEach((record) => {
-    const card = document.createElement('div');
-    card.className = 'history-card';
-    card.tabIndex = 0;
-    card.setAttribute('role', 'button');
-    const mode = record.mode === 'pair' ? '双人对战' : '独自挑战';
-    const opponent = record.opponent ? ` · 对 ${record.opponent.name}` : '';
-    card.innerHTML = `
-      <div class="history-card-title"><span class="history-mode${record.mode === 'pair' ? ' pair' : ''}">${mode}</span>${escapeHtml(formatHistoryTime(record.finishedAt))}</div>
-      <div class="history-card-result${record.won ? ' won' : ''}">${record.won ? '完成全部轨迹' : `找到 ${record.solvedCount}/${record.targetCount}`}${escapeHtml(opponent)}</div>
-      <div class="history-card-meta">${record.targetCount} 个目标 · ${record.length} 位数 · ${record.guessesUsed}/${record.roundLimit} 轮</div>`;
-    const open = () => openHistory(side, record);
-    card.addEventListener('click', open);
-    card.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        open();
-      }
-    });
-    if (side === state.slot) {
-      const remove = document.createElement('button');
-      remove.className = 'history-delete';
-      remove.type = 'button';
-      remove.title = '删除这局历史';
-      remove.setAttribute('aria-label', '删除这局历史');
-      remove.textContent = '×';
-      remove.addEventListener('click', async (event) => {
-        event.stopPropagation();
-        if (!window.confirm('删除这局对战历史？')) return;
-        try {
-          const response = await request('history:delete', { id: record.id });
-          renderPair(response.pair);
-          showToast('这局历史已删除');
-        } catch (error) {
-          showToast(error.message, true);
-        }
-      });
-      card.appendChild(remove);
+function historyCard(record) {
+  const card = document.createElement('div');
+  card.className = 'history-card';
+  const open = document.createElement('button');
+  open.type = 'button';
+  open.className = 'history-open';
+  const title = document.createElement('span');
+  title.className = 'history-card-title';
+  const mode = document.createElement('span');
+  mode.className = `history-mode${record.mode === 'solo' ? '' : ' multi'}`;
+  mode.textContent = historyMode(record);
+  title.append(mode, formatHistoryTime(record.finishedAt));
+  const result = document.createElement('strong');
+  result.className = `history-card-result${record.won ? ' won' : ''}`;
+  const solved = record.won ? '全部找到' : `找到 ${record.solvedCount}/${record.targetCount}`;
+  result.textContent = [record.rank && record.mode !== 'solo' ? `第 ${record.rank} 名` : '',
+    record.failed ? '中途退出' : '', solved, record.opponent ? `对手 ${record.opponent.name}` : ''
+  ].filter(Boolean).join(' · ');
+  const summary = document.createElement('small');
+  summary.className = 'history-card-meta';
+  summary.textContent = `${record.targetCount} 个目标 · ${record.length} 位数 · ${record.guessesUsed}/${record.roundLimit} 轮`;
+  open.append(title, result, summary);
+  open.addEventListener('click', () => openHistory(record));
+  const remove = document.createElement('button');
+  remove.className = 'history-delete';
+  remove.type = 'button';
+  remove.title = '删除这局历史';
+  remove.setAttribute('aria-label', `删除 ${formatHistoryTime(record.finishedAt)} 的${mode.textContent}记录`);
+  remove.textContent = '×';
+  remove.addEventListener('click', async () => {
+    if (!window.confirm('确认删除自己的这局记录？删除后无法恢复。')) return;
+    try {
+      await request('history:delete', { id: record.id });
+      await refreshHistory();
+      showToast('这局记录已删除');
+    } catch (error) {
+      showToast(error.message, true);
     }
-    container.appendChild(card);
   });
+  card.append(open, remove);
+  return card;
 }
 
-function renderPair(pair, duel = state.duel) {
-  state.pair = pair;
-  state.slot = pair.slot;
-  state.duel = duel;
-  document.body.classList.add('pair-mode');
-  $$('.private-only').forEach((element) => element.classList.remove('hidden'));
-  updateClaimOptions(pair);
-  if (!pair.slot) {
-    elements.home.classList.add('hidden');
-    elements.pairClaim.classList.remove('hidden');
-    return;
-  }
-
-  elements.pairClaim.classList.add('hidden');
-  elements.home.classList.add('pair-ready');
-  if (!state.room) elements.home.classList.remove('hidden');
-  elements.leftHistoryPanel.classList.remove('hidden');
-  elements.rightHistoryPanel.classList.remove('hidden');
-  $('#leftHistoryName').textContent = pair.slots.left?.name || '等待认领';
-  $('#rightHistoryName').textContent = pair.slots.right?.name || '等待认领';
-  fillAvatar($('#leftProfileAvatar'), pair.slots.left, 'L');
-  fillAvatar($('#rightProfileAvatar'), pair.slots.right, 'R');
-  $('#leftMeBadge').classList.toggle('hidden', pair.slot !== 'left');
-  $('#rightMeBadge').classList.toggle('hidden', pair.slot !== 'right');
-  $('#leftProfileButton').classList.toggle('hidden', pair.slot !== 'left');
-  $('#rightProfileButton').classList.toggle('hidden', pair.slot !== 'right');
-  renderHistoryList('left');
-  renderHistoryList('right');
-  applyPairIdentity();
-  applyDuelFormState();
-}
-
-async function refreshPairMode() {
+async function refreshHistory(offset = state.historyOffset) {
+  const current = ++state.historyRequest;
   try {
-    const response = await request('pair:state', {});
-    state.privateMode = response.privateMode;
-    if (!response.privateMode) {
-      elements.pairClaim.classList.add('hidden');
-      elements.home.classList.remove('hidden');
-      return false;
+    const { records, hasMore } = await request('history:list', { limit: PAGE_SIZE, offset });
+    if (current !== state.historyRequest) return;
+    if (offset && !records.length) return refreshHistory(Math.max(0, offset - PAGE_SIZE));
+    state.historyOffset = offset;
+    const list = $('#historyList');
+    list.replaceChildren(...records.map(historyCard));
+    list.scrollTop = 0;
+    if (!records.length) {
+      const empty = document.createElement('div');
+      empty.className = 'history-empty';
+      empty.innerHTML = '<span aria-hidden="true">↺</span><strong>还没有对局记录</strong><p>结束第一局后，就能在这里查看每轮猜测，重新挑战同一组数字。</p>';
+      list.appendChild(empty);
     }
-    showFunctionHome();
-    renderPair(response.pair, response.duel);
-    return true;
+    $('#historyPages').classList.toggle('hidden', !hasMore && !offset);
+    $('#historyPrevious').disabled = !offset;
+    $('#historyNext').disabled = !hasMore;
+    $('#historyPageNumber').textContent = String(offset / PAGE_SIZE + 1);
   } catch (error) {
     showToast(error.message, true);
-    return false;
   }
 }
 
-function openHistory(owner, record) {
-  state.selectedHistory = { owner, id: record.id };
+$('#historyNext').addEventListener('click', () => refreshHistory(state.historyOffset + PAGE_SIZE));
+$('#historyPrevious').addEventListener('click', () => refreshHistory(Math.max(0, state.historyOffset - PAGE_SIZE)));
+
+function openHistory(record) {
+  state.selectedHistory = { id: record.id };
   state.historyDetail = null;
-  const ownerName = state.pair?.slots?.[owner]?.name || sideName(owner);
-  const mode = record.mode === 'pair' ? '双人对战' : '独自挑战';
-  $('#historyDialogTitle').textContent = `${ownerName} · ${mode}`;
+  $('#historyDialogTitle').textContent = `${historyMode(record)} · ${record.won ? '全部找到' : `找到 ${record.solvedCount}/${record.targetCount}`}`;
   $('#historyDialogMeta').textContent = `${formatHistoryTime(record.finishedAt)} · ${record.targetCount} 个目标 · ${record.length} 位数 · ${record.guessesUsed} 轮`;
+  $('#historyRankings').replaceChildren();
   elements.historyStrategy.classList.add('hidden');
   elements.historyBoards.replaceChildren();
   elements.historyAnswers.replaceChildren();
@@ -288,11 +190,30 @@ function openHistory(owner, record) {
   elements.historyDialog.showModal();
 }
 
+function renderHistoryRankings(record) {
+  const rankings = $('#historyRankings');
+  const players = record.participants || [];
+  rankings.classList.toggle('hidden', players.length < 2);
+  rankings.replaceChildren();
+  if (players.length < 2) return;
+  for (const player of players) {
+    const row = document.createElement('li');
+    const place = document.createElement('b');
+    place.textContent = `#${player.rank}`;
+    const score = document.createElement('span');
+    score.textContent = `${player.failed ? '中途退出 · ' : ''}${player.solvedCount}/${record.targetCount} · ${player.guessesUsed} 轮`;
+    row.append(place, player.name, score);
+    rankings.appendChild(row);
+  }
+}
+
 async function showSelectedStrategy() {
   try {
     if (!state.historyDetail) {
       const selected = state.selectedHistory;
-      state.historyDetail = (await request('history:get', selected)).record;
+      const { record } = await request('history:get', selected);
+      if (state.selectedHistory !== selected) return;
+      state.historyDetail = record;
     }
     const record = state.historyDetail;
     const visible = !elements.historyStrategy.classList.contains('hidden');
@@ -301,6 +222,7 @@ async function showSelectedStrategy() {
       $('#viewStrategyButton').textContent = '查看这局策略';
       return;
     }
+    renderHistoryRankings(record);
     const available = Math.min(window.innerWidth - 90, 840);
     const gaps = Math.max(0, record.targetCount - 1) * 12 + record.targetCount * Math.max(0, record.length - 1) * 2;
     const size = Math.max(17, Math.min(24, Math.floor((available - gaps) / (record.targetCount * record.length))));
@@ -321,7 +243,7 @@ async function showSelectedStrategy() {
 }
 
 function openProfile() {
-  const profile = state.pair?.slots?.[state.slot];
+  const profile = state.user;
   if (!profile) return;
   state.profileAvatar = profile.avatar || '';
   elements.profileName.value = profile.name;
@@ -360,47 +282,9 @@ async function prepareAvatar(file) {
 
 function previewProfileAvatar() {
   fillAvatar(elements.avatarPicker, {
-    name: elements.profileName.value || state.pair?.slots?.[state.slot]?.name,
+    name: elements.profileName.value || state.user?.name,
     avatar: state.profileAvatar
   });
-}
-
-function setConfigValues(config) {
-  elements.targets.value = config.targetCount;
-  elements.length.value = config.length;
-  elements.rounds.value = config.roundLimit;
-  elements.targetValue.textContent = config.targetCount;
-  elements.lengthValue.textContent = config.length;
-  elements.roundValue.textContent = config.roundLimit;
-  elements.roundPreview.textContent = config.roundLimit;
-}
-
-function applyDuelFormState() {
-  const invitation = state.duel;
-  elements.duelDot.classList.toggle('hidden', invitation?.role !== 'invitee');
-  const viewingDuel = state.mode === 'duel';
-  $$('.mode-tab').forEach((button) => {
-    button.disabled = Boolean(invitation) && button.dataset.mode !== 'duel';
-  });
-  const locked = viewingDuel && Boolean(invitation);
-  if (locked) setConfigValues(invitation);
-  for (const input of [elements.targets, elements.length, elements.rounds]) input.disabled = locked;
-  elements.duelCancel.classList.toggle('hidden', !locked);
-
-  if (!viewingDuel) {
-    elements.startButton.disabled = Boolean(invitation);
-    return;
-  }
-  if (!invitation) {
-    elements.startButton.disabled = false;
-    elements.startButton.querySelector('span').textContent = '发起比赛';
-  } else if (invitation.role === 'host') {
-    elements.startButton.disabled = true;
-    elements.startButton.querySelector('span').textContent = '等待对方加入';
-  } else {
-    elements.startButton.disabled = false;
-    elements.startButton.querySelector('span').textContent = '加入比赛';
-  }
 }
 
 function updatePreview() {
@@ -412,28 +296,12 @@ function updatePreview() {
   elements.roundPreview.textContent = recommended;
 }
 
-function showGame() {
-  elements.home.classList.add('hidden');
-  elements.pairClaim.classList.add('hidden');
-  elements.game.classList.remove('hidden');
-}
-
-function updateLobbySession(room) {
-  if (room.status === 'lobby' && room.viewer?.token) {
-    sessionStorage.setItem('shuji:lobby', JSON.stringify({
-      code: room.code,
-      token: room.viewer.token
-    }));
-  } else {
-    sessionStorage.removeItem('shuji:lobby');
-  }
-}
-
 function setBoardSize(room) {
   const available = Math.min(window.innerWidth - 48, 1240);
   const boardGaps = Math.max(0, room.targetCount - 1) * 12;
   const cellGaps = room.targetCount * Math.max(0, room.length - 1) * 2;
-  const size = Math.max(18, Math.min(28,
+  const maxSize = room.targetCount === 1 && room.roundLimit <= 10 ? 44 : 28;
+  const size = Math.max(18, Math.min(maxSize,
     Math.floor((available - boardGaps - cellGaps) / (room.targetCount * room.length))));
   elements.boards.style.setProperty('--tile-size', `${size}px`);
   elements.resultBoards.style.setProperty('--tile-size', `${size}px`);
@@ -485,26 +353,22 @@ function renderLobby(room) {
   elements.play.classList.add('hidden');
   elements.results.classList.add('hidden');
   elements.copyCode.textContent = room.code;
-  elements.copyCode.classList.toggle('hidden', room.directPair);
-  $('#directWaiting').classList.toggle('hidden', !room.directPair);
-  $('.room-code-wrap small').textContent = room.directPair ? '双人空间 · 无需房间号' : '点击房间号复制到剪贴板';
-  $('.room-code-wrap p').textContent = room.directPair
-    ? '保持页面打开，另一边选择“直接对战”后会自动开始。'
-    : room.pairMode
-      ? '另一边加入后，由房主开始这场双人对战。'
-    : '朋友加入后，由房主统一开始。最多支持 30 人。';
-  elements.lobbyCount.textContent = room.players.length;
+  $('#lobbySettings').textContent = `${room.targetCount} 个目标 · 每个 ${room.length} 位 · 最多 ${room.roundLimit} 轮`;
+  elements.lobbyCount.textContent = `${room.players.filter(player => player.connected).length} / 30`;
   elements.lobbyPlayers.replaceChildren();
   room.players.forEach((player) => {
     const pill = document.createElement('span');
     pill.className = `player-pill${player.id === room.hostId ? ' host' : ''}${player.connected ? '' : ' offline'}`;
-    pill.append(avatarNode(player), document.createTextNode(player.name));
+    pill.append(avatarNode(player), player.name, player.id === room.viewerId ? '（我）' : '', player.connected ? '' : ' · 重连中');
     elements.lobbyPlayers.appendChild(pill);
   });
   const isHost = room.viewerId === room.hostId;
-  elements.begin.classList.toggle('hidden', !isHost || room.directPair);
-  elements.waiting.classList.toggle('hidden', isHost && !room.directPair);
-  elements.waiting.textContent = room.directPair ? '正在等待另一边…' : '等待房主开始...';
+  const offline = room.players.some(player => !player.connected);
+  elements.begin.classList.toggle('hidden', !isHost);
+  elements.begin.disabled = room.players.length < 2 || offline;
+  elements.begin.querySelector('span').textContent = room.players.length < 2
+    ? '等待其他玩家加入' : offline ? '等待玩家重新连接' : `开始 ${room.players.length} 人对局`;
+  elements.waiting.classList.toggle('hidden', isHost);
 }
 
 function renderStatus(room) {
@@ -512,7 +376,7 @@ function renderStatus(room) {
   room.players.forEach((player, index) => {
     const chip = document.createElement('div');
     chip.className = `rank-chip${player.id === room.viewerId ? ' me' : ''}${player.failed ? ' failed' : ''}`;
-    const progress = player.failed ? '已失败' : `${player.solvedCount}/${room.targetCount} · ${player.guessesUsed}轮`;
+    const progress = player.failed ? '已退出' : !player.connected && !player.finishedAt ? '重连中' : `${player.solvedCount}/${room.targetCount} · ${player.guessesUsed}轮`;
     const rank = document.createElement('b');
     rank.textContent = `#${index + 1}`;
     chip.append(avatarNode(player), rank, document.createTextNode(`${player.name} · ${progress}`));
@@ -520,18 +384,27 @@ function renderStatus(room) {
   });
 }
 
-function renderPlay(room) {
+function renderPlay(room, previous) {
   elements.lobby.classList.add('hidden');
   elements.play.classList.remove('hidden');
   elements.results.classList.add('hidden');
   elements.roundNow.textContent = room.viewer.guessesUsed;
   elements.solvedNow.textContent = room.viewer.solvedCount;
   renderStatus(room);
-  renderBoards(elements.boards, room.viewer, room);
+  // Other players' moves only change the rankings. Keep the local board and scroll position intact.
+  if (previous?.code !== room.code || previous.status !== 'playing' ||
+      previous.viewer.guessesUsed !== room.viewer.guessesUsed) {
+    renderBoards(elements.boards, room.viewer, room);
+  }
   const disabled = Boolean(room.viewer.finishedAt);
   elements.guessInput.disabled = disabled;
   elements.guessForm.querySelector('button').disabled = disabled;
-  if (!disabled) setTimeout(() => elements.guessInput.focus(), 0);
+  elements.guessForm.classList.toggle('hidden', disabled);
+  $('#finishNotice').classList.toggle('hidden', !disabled);
+  if (disabled) {
+    const remaining = room.players.filter(player => !player.finishedAt).length;
+    $('#finishNotice').textContent = `已完成作答，等待其余 ${remaining} 人结束。赛后可在对局记录中复盘。`;
+  }
 }
 
 function renderResults(room) {
@@ -542,7 +415,7 @@ function renderResults(room) {
   const won = own?.solvedCount === room.targetCount;
   $('#resultTitle').textContent = own?.failed ? '已退出，本局失败' : won ? '全部轨迹已找到' : '追迹告一段落';
   $('#resultCopy').textContent = room.mode === 'multi'
-    ? '点击玩家 ID，查看每个人留下的完整推理轨迹。'
+    ? `你排名第 ${room.players.findIndex(player => player.id === room.viewerId) + 1}。选择玩家，查看每个人的推理轨迹。`
     : `${own?.guessesUsed || 0} 轮猜测，${own?.solvedCount || 0} 个目标被成功锁定。`;
 
   elements.resultTabs.replaceChildren();
@@ -590,123 +463,161 @@ function syncGameTimer(room) {
     return;
   }
   const update = () => {
-    const end = room.finishedAt || Date.now();
+    const end = room.viewer.finishedAt || room.finishedAt || Date.now();
     elements.elapsed.textContent = formatElapsed(end - room.startedAt);
   };
   update();
   if (room.status === 'playing') state.timer = setInterval(update, 1000);
 }
 
+function rememberRoom(room) {
+  // The account cookie authenticates the player. Only the room code is needed to reconnect.
+  if (room?.status === 'lobby' || room?.status === 'playing') {
+    sessionStorage.setItem('shuji:active', JSON.stringify({ account: state.user.id, code: room.code }));
+  } else {
+    sessionStorage.removeItem('shuji:active');
+  }
+}
+
+function renderResume(activeRoom) {
+  state.activeRoom = activeRoom;
+  $('#resumePanel').classList.toggle('hidden', !activeRoom);
+  if (activeRoom) {
+    $('#resumeLabel').textContent = activeRoom.mode === 'solo'
+      ? '你还有一局未结束的独自挑战。'
+      : `你已在房间 ${activeRoom.code}，可切换到这台设备继续。`;
+  }
+}
+
+async function resumeRoom(activeRoom) {
+  if (!activeRoom) return;
+  $('#resumeButton').disabled = true;
+  try {
+    applyRoom((await request('room:resume', { code: activeRoom.code })).room);
+  } catch (error) {
+    showToast(error.message, true);
+    if (socket.connected) {
+      try {
+        const response = await request('account:get', {});
+        if (!response.activeRoom) showHome();
+        renderResume(response.activeRoom);
+      } catch (refreshError) {
+        showToast(refreshError.message, true);
+      }
+    }
+  } finally {
+    $('#resumeButton').disabled = false;
+  }
+}
+
+function showHome() {
+  clearInterval(state.timer);
+  rememberRoom(null);
+  state.room = null;
+  state.selectedResultPlayer = null;
+  elements.guessInput.value = '';
+  elements.game.classList.add('hidden');
+  elements.home.classList.remove('hidden');
+  renderResume(null);
+  refreshHistory(0);
+}
+
 function applyRoom(room) {
+  if (state.leaving) return;
+  if (state.room?.code !== room.code) {
+    state.selectedResultPlayer = null;
+    elements.guessInput.value = '';
+  }
+  const previous = state.room;
+  const focus = room.status === 'playing' && (state.room?.status !== 'playing' || state.room?.code !== room.code);
   state.room = room;
-  updateLobbySession(room);
-  showGame();
+  renderResume(null);
+  rememberRoom(room);
+  elements.home.classList.add('hidden');
+  elements.game.classList.remove('hidden');
   syncGameTimer(room);
   setBoardSize(room);
-  elements.name.value = room.viewer?.name || elements.name.value;
-  elements.roomLabel.textContent = room.mode === 'solo' ? '单人挑战' : room.directPair ? '双人直接对战' : `房间 ${room.code}`;
+  elements.roomLabel.textContent = room.mode === 'solo' ? '独自挑战' : `房间 ${room.code}`;
   elements.roundLimit.textContent = room.roundLimit;
   elements.targetCount.textContent = room.targetCount;
+  elements.roundNow.textContent = room.viewer.guessesUsed;
+  elements.solvedNow.textContent = room.viewer.solvedCount;
   elements.guessLength.textContent = room.length;
   elements.guessInput.maxLength = room.length;
   elements.guessInput.placeholder = '0'.repeat(room.length);
+  $('.game-meta').classList.toggle('hidden', room.status === 'lobby');
+  $('#gameTitle').textContent = room.status === 'lobby' ? '等待开局' : room.status === 'finished' ? '对局结果' : '追踪全部数字';
+  $('#backButton').textContent = room.status === 'finished' ? '返回大厅' : room.status === 'lobby' ? '离开房间' : '退出对局';
   if (room.status === 'lobby') renderLobby(room);
-  else if (room.status === 'playing') renderPlay(room);
+  else if (room.status === 'playing') renderPlay(room, previous);
   else renderResults(room);
+  if (focus && !room.viewer.finishedAt) elements.guessInput.focus({ preventScroll: true });
 }
 
-$$('.mode-tab').forEach((button) => {
-  button.addEventListener('click', () => {
-    state.mode = button.dataset.mode;
-    $$('.mode-tab').forEach((item) => item.classList.toggle('active', item === button));
-    $$('.join-only').forEach((item) => item.classList.toggle('hidden', state.mode !== 'join'));
-    $$('.config-only').forEach((item) => item.classList.toggle('hidden', state.mode === 'join'));
-    elements.startButton.disabled = false;
-    elements.startButton.querySelector('span').textContent =
-      state.mode === 'join' ? '进入房间'
-        : state.mode === 'create' ? '创建竞赛'
-          : state.mode === 'duel' ? '直接对战'
-            : '开始追迹';
-    applyDuelFormState();
+function selectMode(mode) {
+  state.mode = mode;
+  $$('.mode-tab').forEach((item) => {
+    item.classList.toggle('active', item.dataset.mode === mode);
+    item.setAttribute('aria-pressed', String(item.dataset.mode === mode));
   });
-});
+  $$('.join-only').forEach((item) => item.classList.toggle('hidden', mode !== 'join'));
+  $$('.config-only').forEach((item) => item.classList.toggle('hidden', mode === 'join'));
+  elements.code.disabled = mode !== 'join';
+  elements.code.required = mode === 'join';
+  elements.startButton.querySelector('span').textContent =
+    mode === 'join' ? '进入房间' : mode === 'create' ? '创建房间' : '开始追迹';
+  $('#modeHint').textContent = {
+    solo: '独自练习，结束后可以复盘每轮猜测。',
+    create: '创建后分享房间号或链接，2–30 人可以一起竞速。',
+    join: '输入朋友分享的 6 位房间号，等待房主开始。'
+  }[mode];
+}
 
-$$('[data-claim-side]').forEach((button) => {
-  button.addEventListener('click', async () => {
-    const side = button.dataset.claimSide;
-    button.disabled = true;
-    try {
-      const response = await request('pair:claim', { side, name: elements.claimName.value });
-      localStorage.setItem('shuji:pair-token', response.token);
-      socket.auth.pairToken = response.token;
-      renderPair(response.pair);
-      showToast(`已进入${sideName(side)}`);
-    } catch (error) {
-      showToast(error.message, true);
-    } finally {
-      button.disabled = false;
-    }
-  });
-});
+$$('.mode-tab').forEach(button => button.addEventListener('click', () => {
+  selectMode(button.dataset.mode);
+  if (state.mode === 'join') elements.code.focus();
+}));
 
-[elements.targets, elements.length].forEach((input) => input.addEventListener('input', updatePreview));
+elements.code.addEventListener('input', () => {
+  elements.code.value = elements.code.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+});
+[elements.targets, elements.length].forEach(input => input.addEventListener('input', updatePreview));
 elements.rounds.addEventListener('input', () => {
   elements.roundValue.textContent = elements.rounds.value;
 });
-elements.duelCancel.addEventListener('click', async () => {
-  elements.duelCancel.disabled = true;
-  try {
-    await request('pair:duel:cancel', {});
-    state.duel = null;
-    applyDuelFormState();
-    showToast('这场比赛已放弃，不会计入历史');
-  } catch (error) {
-    showToast(error.message, true);
-    await refreshPairMode();
-  } finally {
-    elements.duelCancel.disabled = false;
-  }
-});
-elements.startForm.addEventListener('submit', async (event) => {
+$('#resumeButton').addEventListener('click', () => resumeRoom(state.activeRoom));
+
+elements.startForm.addEventListener('submit', async event => {
   event.preventDefault();
+  if (elements.startButton.disabled) return;
   elements.startButton.disabled = true;
   try {
     const payload = {
-      name: elements.name.value,
       targetCount: Number(elements.targets.value),
       length: Number(elements.length.value),
       roundLimit: Number(elements.rounds.value),
-      code: elements.code.value
+      code: elements.code.value.trim().toUpperCase()
     };
-    if (state.mode === 'duel') {
-      const response = state.duel?.role === 'invitee'
-        ? await request('pair:duel:accept', {})
-        : await request('pair:duel:propose', payload);
-      if (response.room) {
-        state.duel = null;
-        applyRoom(response.room);
-      } else {
-        state.duel = response.duel;
-        applyDuelFormState();
-        showToast('比赛已发出，等待对方加入');
-      }
-    } else {
-      const eventName = state.mode === 'solo' ? 'game:solo' : state.mode === 'create' ? 'room:create' : 'room:join';
-      applyRoom((await request(eventName, payload)).room);
-    }
+    const eventName = { solo: 'game:solo', create: 'room:create', join: 'room:join' }[state.mode];
+    applyRoom((await request(eventName, payload)).room);
+    if (new URL(location.href).searchParams.has('room')) history.replaceState(null, '', gamePath);
   } catch (error) {
     showToast(error.message, true);
+    if (socket.connected) {
+      try { renderResume((await request('account:get', {})).activeRoom); } catch {}
+    }
   } finally {
     elements.startButton.disabled = false;
-    applyDuelFormState();
   }
 });
 
 elements.begin.addEventListener('click', async () => {
+  elements.begin.disabled = true;
   try {
     await request('room:start', { code: state.room.code, token: state.room.viewer.token });
   } catch (error) {
     showToast(error.message, true);
+    if (state.room?.status === 'lobby') renderLobby(state.room);
   }
 });
 
@@ -742,14 +653,28 @@ elements.copyCode.addEventListener('click', async () => {
   }
 });
 
+$('#copyRoomLink').addEventListener('click', async () => {
+  const link = new URL(gamePath, location.origin);
+  link.searchParams.set('room', state.room.code);
+  try {
+    await copyText(link.href);
+    showToast('房间链接已复制，可以发给朋友了');
+  } catch {
+    window.prompt('复制下方房间链接', link.href);
+  }
+});
+
 elements.guessInput.addEventListener('input', () => {
   elements.guessInput.value = elements.guessInput.value.replace(/\D/g, '').slice(0, state.room?.length || 10);
 });
 
 elements.guessForm.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (state.sending || state.room?.status !== 'playing' || state.room.viewer.finishedAt) return;
+  state.sending = true;
   const guess = elements.guessInput.value;
   if (guess.length !== state.room.length) {
+    state.sending = false;
     showToast(`请输入 ${state.room.length} 位数字`, true);
     return;
   }
@@ -761,45 +686,55 @@ elements.guessForm.addEventListener('submit', async (event) => {
   } catch (error) {
     showToast(error.message, true);
   } finally {
-    button.disabled = false;
+    state.sending = false;
+    button.disabled = Boolean(state.room?.viewer?.finishedAt);
   }
 });
 
-socket.on('room:update', applyRoom);
+window.shujiHasLiveGame = () => state.room?.status === 'playing' && !state.room.viewer.finishedAt;
 
-async function leaveAndGo(destination, { reload = false } = {}) {
+async function leaveAndGo(destination = null) {
   if (state.leaving) return;
+  if (window.shujiHasLiveGame() && !window.confirm('退出后，这局会记为中途退出。确认离开？')) return;
   state.leaving = true;
-  sessionStorage.removeItem('shuji:lobby');
-  if (state.room?.viewer?.token) {
-    const leave = request('room:leave', {
-      code: state.room.code,
-      token: state.room.viewer.token,
-      abandon: state.room.status !== 'finished'
-    }).catch(() => {});
-    await Promise.race([
-      leave,
-      new Promise((resolve) => setTimeout(resolve, 350))
-    ]);
+  try {
+    if (state.room && state.room.status !== 'finished') {
+      await request('room:leave', { code: state.room.code, token: state.room.viewer.token, abandon: true });
+    }
+    if (destination) {
+      rememberRoom(null);
+      location.assign(destination);
+    } else {
+      showHome();
+    }
+  } catch (error) {
+    showToast(error.message, true);
+    if (socket.connected) {
+      try {
+        const { activeRoom } = await request('account:get', {});
+        if (!activeRoom) showHome();
+      } catch {}
+    }
+  } finally {
+    state.leaving = false;
   }
-  if (reload) location.reload();
-  else location.assign(destination);
 }
 
-function returnToShujiHome() {
-  leaveAndGo(null, { reload: true });
-}
-
-$('#homeButton').addEventListener('click', returnToShujiHome);
-$('#backButton').addEventListener('click', returnToShujiHome);
-$('#functionHome').addEventListener('click', (event) => {
+$('#homeButton').addEventListener('click', () => leaveAndGo());
+$('#backButton').addEventListener('click', () => leaveAndGo());
+$('#functionHome').addEventListener('click', event => {
   if (!state.room) return;
   event.preventDefault();
   leaveAndGo(event.currentTarget.href);
 });
+$('#game-shell .brand').addEventListener('click', event => {
+  if (!state.room) return;
+  event.preventDefault();
+  leaveAndGo();
+});
 
-$('#leftProfileButton').addEventListener('click', openProfile);
-$('#rightProfileButton').addEventListener('click', openProfile);
+$('#profileButton').addEventListener('click', openProfile);
+
 elements.avatarPicker.addEventListener('click', () => elements.avatarInput.click());
 elements.avatarInput.addEventListener('change', async () => {
   const file = elements.avatarInput.files[0];
@@ -825,11 +760,11 @@ $('#removeAvatarButton').addEventListener('click', () => {
 elements.saveProfile.addEventListener('click', async () => {
   elements.saveProfile.disabled = true;
   try {
-    const response = await request('pair:profile', {
+    const response = await request('account:profile', {
       name: elements.profileName.value,
       avatar: state.profileAvatar
     });
-    renderPair(response.pair);
+    applyProfile(response.user);
     elements.profileDialog.close();
     showToast('个人资料已保存');
   } catch (error) {
@@ -868,7 +803,8 @@ $('#helpButton').addEventListener('click', () => {
     <p>系统会生成 N 个互不相同、可含前导零的 M 位数字。每轮输入一个 M 位数字，它会同时作用于所有尚未找到的目标。</p>
     <div class="legend"><span class="green">绿色 · 数字与位置都正确</span><span class="orange">橙色 · 数字存在但位置错误</span><span class="gray">灰色 · 不存在或数量已用尽</span></div>
     <p>重复数字严格按出现次数判定。猜中一个目标后，该列整行变绿，之后不再显示提示。找到全部目标即可获胜。</p>
-    <p><b>推荐轮次：</b>N + ⌈log₂(M)⌉ + 6，可在 4–30 轮之间自由调整。它以反馈的信息论下界为基础，再加入重复数字定位、逐个命中与人类操作余量。</p>`;
+    <p><b>创建房间</b>后，分享房间号或链接给已有账号的朋友。2–30 人可一起竞速。所有人猜同一组数字，比赛中只显示进度和排名。</p>
+    <p>所有人结束后可查看完整棋盘。每个账号独立保存自己的对局，包含中途退出的记录。断线后 60 秒内可以继续。</p>`;
   elements.dialog.showModal();
 });
 
@@ -885,16 +821,6 @@ function applyTheme(theme) {
   document.querySelector('meta[name="theme-color"]').content = light ? '#f5f8fb' : '#0a0f1b';
 }
 
-async function resumeLobby() {
-  const saved = JSON.parse(sessionStorage.getItem('shuji:lobby') || 'null');
-  if (!saved) return;
-  try {
-    applyRoom((await request('room:resume', saved)).room);
-  } catch {
-    sessionStorage.removeItem('shuji:lobby');
-  }
-}
-
 $('#themeButton').addEventListener('click', () => {
   const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
   localStorage.setItem('shuji:theme', next);
@@ -905,19 +831,82 @@ window.addEventListener('resize', () => {
   if (state.room) setBoardSize(state.room);
 });
 
+function readSavedRoom() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem('shuji:active'));
+    return saved?.account === state.user.id ? saved.code : null;
+  } catch {
+    return null;
+  }
+}
+
+async function syncAccount() {
+  try {
+    const { user, activeRoom } = await request('account:get', {});
+    if (state.user.id !== user.id) {
+      location.reload();
+      return;
+    }
+    applyProfile(user);
+    setConnectionNotice('');
+    if (activeRoom && activeRoom.code === readSavedRoom()) {
+      await resumeRoom(activeRoom);
+    } else {
+      if (state.room && state.room.status !== 'finished') {
+        showHome();
+        showToast('上一局已结束或已在其他设备继续。');
+      }
+      renderResume(activeRoom);
+    }
+    await refreshHistory();
+  } catch (error) {
+    if (socket.connected) {
+      setConnectionNotice(`${error.message}，正在重试…`);
+      setTimeout(() => { if (socket.connected) syncAccount(); }, 3000);
+    }
+  }
+}
+
 applyTheme(localStorage.getItem('shuji:theme') || 'light');
 updatePreview();
-socket.on('pair:update', () => {
-  if (state.privateMode) refreshPairMode();
-});
-socket.on('pair:duel-notice', (payload) => {
-  showToast(payload?.message || '这场直接对战已取消', true);
-});
-socket.on('pair:opponent-left', (payload) => {
-  showToast(payload?.message || '对手退出了比赛，你可以继续完成这一局', true);
-});
-socket.on('connect', async () => {
-  const privateAccess = await refreshPairMode();
-  if (!privateAccess) await loadFixedIdentity();
-  if (!privateAccess || state.slot) resumeLobby();
+window.shujiAccount.ready.then(({ user }) => {
+  applyProfile(user);
+  localStorage.removeItem('shuji:pair-token');
+  sessionStorage.removeItem('shuji:lobby');
+  const code = new URL(location.href).searchParams.get('room')?.trim().toUpperCase();
+  if (code && /^[A-Z0-9]{6}$/.test(code)) {
+    elements.code.value = code;
+    selectMode('join');
+  } else {
+    selectMode('solo');
+  }
+  socket = io({ path: `${gamePath}socket.io`, autoConnect: false });
+  socket.on('connect', syncAccount);
+  socket.on('connect_error', error => {
+    if (error.data?.code === 'AUTH_REQUIRED') return window.shujiAccount.expired();
+    setConnectionNotice('连接暂时中断，正在重试…');
+  });
+  socket.on('disconnect', () => {
+    if (!state.leaving) setConnectionNotice(window.shujiHasLiveGame()
+      ? '正在重新连接，60 秒内恢复连接可继续对局。' : '连接中断，正在重新连接…');
+  });
+  socket.on('account:expired', () => window.shujiAccount.expired());
+  socket.on('history:update', () => {
+    if (!state.room) refreshHistory();
+  });
+  socket.on('room:update', room => {
+    if (state.room?.code === room.code) applyRoom(room);
+  });
+  socket.on('room:replaced', async ({ code }) => {
+    if (state.room?.code !== code) return;
+    showHome();
+    try {
+      const { activeRoom } = await request('account:get', {});
+      renderResume(activeRoom);
+      showToast(activeRoom ? '对局已切换到其他设备。' : '房间已过期。');
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  });
+  socket.connect();
 });

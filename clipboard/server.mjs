@@ -36,7 +36,6 @@ if (!/^[a-f0-9]{48}$/.test(token)) throw new Error('Invalid access token file');
 const gpuMonitorToken = readOrCreate(join(dataDir, 'gpu-monitor-token'), () => randomBytes(32).toString('hex')).trim();
 if (!/^[a-f0-9]{64}$/.test(gpuMonitorToken)) throw new Error('Invalid GPU monitor token file');
 const security = createSecurity({ dataDir, token, origin: process.env.PUBLIC_ORIGIN || '', behindProxy: process.env.BEHIND_PROXY === '1', basePath: process.env.PUBLIC_BASE_PATH || '', sessionSeconds: Number(process.env.SESSION_SECONDS) || 2592000, rateLimit: Number(process.env.RATE_LIMIT) || 1200, loginLimit: Number(process.env.LOGIN_LIMIT) || 10 });
-const upgradedSessions = new Map();
 
 const clipboardStatePath = join(dataDir, 'text.json');
 let clipboardState = JSON.parse(readOrCreate(clipboardStatePath, () => JSON.stringify({ text: '', updatedAt: null, revision: 0 })));
@@ -606,8 +605,17 @@ function shujiPath(rawUrl = '/') {
 }
 
 function shujiHeaders(req) {
+  // Only the game cookie crosses this boundary. A Note session grants no game role.
+  const headers = { ...req.headers };
+  delete headers.authorization;
+  delete headers['x-eunnote-shuji-admin'];
+  delete headers['proxy-authorization'];
+  delete headers.cookie;
+  const gameCookie = (req.headers.cookie || '').split(';').map(item => item.trim())
+    .find(item => item.startsWith('shuji_session='));
+  if (gameCookie) headers.cookie = gameCookie;
   return {
-    ...req.headers,
+    ...headers,
     host: `${shujiTarget.hostname}:${shujiTarget.port}`,
     'x-forwarded-for': security.clientIp(req),
     'x-forwarded-host': req.headers.host || '',
@@ -668,13 +676,12 @@ const server = http.createServer({ maxHeaderSize: 16384 }, async (req, res) => {
     }
     if (path === '/auth/session' && req.method === 'GET') return reply(res, authorized(req) ? 200 : 401, { authenticated: authorized(req) });
     if (path === '/auth/logout' && req.method === 'POST') {
-      const sessionId = security.logout(req, res);
-      for (const [socket, session] of upgradedSessions) if (session.id === sessionId) socket.destroy();
+      security.logout(req, res);
       return reply(res, 200, { ok: true });
     }
     const privatePage = ['/', '/clipboard', '/clipboard/', '/notion', '/notion/'].includes(path);
-    if ((privatePage || path === '/shuji' || path.startsWith('/shuji/')) && !authorized(req)) {
-      if (['GET', 'HEAD'].includes(req.method) && (privatePage || ['/shuji', '/shuji/'].includes(path))) {
+    if (privatePage && !authorized(req)) {
+      if (['GET', 'HEAD'].includes(req.method)) {
         res.writeHead(303, { Location: `${publicPath('/auth/')}?next=${encodeURIComponent(publicPath(path))}` });
         return res.end();
       }
@@ -688,7 +695,7 @@ const server = http.createServer({ maxHeaderSize: 16384 }, async (req, res) => {
     if (req.method === 'GET' && path === '/clipboard/app.js') return reply(res, 200, clipboardScript, 'text/javascript; charset=utf-8');
     if (req.method === 'GET' && path === '/app.js') return reply(res, 200, clipboardScript, 'text/javascript; charset=utf-8');
     if (['GET', 'HEAD'].includes(req.method) && path === '/healthz') return reply(res, 200, { ok: true });
-    if (path === '/shuji' && req.method === 'GET') { res.writeHead(308, { Location: publicPath('/shuji/') }); return res.end(); }
+    if (path === '/shuji' && req.method === 'GET') { res.writeHead(308, { Location: publicPath('/shuji/') + url.search }); return res.end(); }
     if (path.startsWith('/shuji/')) return proxyShuji(req, res);
     if (path === '/notion' && req.method === 'GET') { res.writeHead(308, { Location: publicPath('/notion/') }); return res.end(); }
     if (req.method === 'GET' && path === '/notion/') return reply(res, 200, notionPage, 'text/html; charset=utf-8');
@@ -780,8 +787,8 @@ server.keepAliveTimeout = 5000;
 server.maxConnections = 512;
 server.on('upgrade', (req, socket, head) => {
   const rejection = security.check(req);
-  if (rejection || !authorized(req)) {
-    socket.end(`HTTP/1.1 ${rejection?.status || 401} Access denied\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  if (rejection) {
+    socket.end(`HTTP/1.1 ${rejection.status} Access denied\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
     return;
   }
   if (basePath) {
@@ -790,19 +797,7 @@ server.on('upgrade', (req, socket, head) => {
   }
   const path = (req.url || '').split('?')[0];
   if (!path.startsWith('/shuji/socket.io/')) return socket.destroy();
-  const session = security.socketSession(req);
-  if (session) {
-    upgradedSessions.set(socket, session);
-    let expiry;
-    function scheduleExpiry() {
-      const remaining = session.expires - Date.now();
-      if (remaining <= 0) return socket.destroy();
-      expiry = setTimeout(scheduleExpiry, Math.min(2147483647, remaining));
-      expiry.unref();
-    }
-    scheduleExpiry();
-    socket.once('close', () => { clearTimeout(expiry); upgradedSessions.delete(socket); });
-  }
+  // Shuji authenticates the handshake and owns revocation/expiry of its sockets.
   const proxy = http.request({ ...shujiTarget, method: req.method, path: shujiPath(req.url), headers: shujiHeaders(req) });
   proxy.on('upgrade', (upstream, upstreamSocket, upstreamHead) => {
     const headers = [];

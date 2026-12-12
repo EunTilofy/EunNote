@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, writeFile, rm, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,7 +12,7 @@ import { createSecurity } from './security.mjs';
 
 const { io } = createRequire(new URL('../shuji/package.json', import.meta.url))('socket.io-client');
 
-test('sessions protect all pages, uploads and game transports; logout and key rotation revoke access', async () => {
+test('Note and Shuji have independent access controls, session revocation and cookie scopes', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'eunnote-security-'));
   const children = new Set();
   let gateway;
@@ -46,12 +46,12 @@ test('sessions protect all pages, uploads and game transports; logout and key ro
     await startGateway();
     const key = (await readFile(join(directory, 'access-token'), 'utf8')).trim();
     const bearer = { Authorization: `Bearer ${key}` };
-    for (const path of ['/', '/clipboard/', '/notion/', '/shuji/']) {
+    for (const path of ['/', '/clipboard/', '/notion/']) {
       const response = await fetch(base + path, { redirect: 'manual' });
       assert.equal(response.status, 303);
       assert.ok(response.headers.get('location').startsWith('/eunnote/auth/'));
     }
-    for (const path of ['/api/text', '/notion/api/state', '/shuji/socket.io/?EIO=4&transport=polling']) {
+    for (const path of ['/api/text', '/notion/api/state']) {
       assert.equal((await fetch(base + path)).status, 401);
     }
     assert.equal((await fetch(base + '/api/text', { headers: { Cookie: `note_key=${key}` } })).status, 401, 'legacy master-key cookies are rejected');
@@ -87,28 +87,61 @@ test('sessions protect all pages, uploads and game transports; logout and key ro
     await new Promise(resolve => listener.close(resolve));
     const gameDir = join(directory, 'game');
     await mkdir(gameDir);
+    const grant = execFileSync(process.execPath, ['../shuji/bootstrap-owner.js', 'testOwner'], {
+      cwd: import.meta.dirname, env: { ...process.env, SHUJI_DATA_DIR: gameDir }, encoding: 'utf8'
+    }).trim();
     game = (await launch('../shuji/server.js', { HOST: '127.0.0.1', PORT: String(gamePort), SHUJI_DATA_DIR: gameDir, FUNCTION_KEY_FILE: join(directory, 'access-token'), REQUIRE_FUNCTION_ACCESS: '1', PUBLIC_BASE_PATH: '/eunnote' })).child;
     await stop(gateway);
     await startGateway(gamePort);
     assert.equal((await fetch(base + '/api/text', { headers })).status, 200, 'sessions survive gateway restart');
-    assert.equal((await fetch(`http://127.0.0.1:${gamePort}/api/function-access`, { headers: bearer })).status, 401, 'direct backend cannot bypass the gateway');
-    assert.equal((await fetch(base + '/shuji/api/function-access', { headers })).status, 200);
-    const gamePage = await (await fetch(base + '/shuji/', { headers })).text();
-    assert.match(gamePage, /src="\/eunnote\/shuji\/app.js"/);
-    assert.match(gamePage, /src="\/eunnote\/auth\/client.js"/);
-    await assert.rejects(new Promise((resolve, reject) => {
-      const anonymous = io(new URL(base).origin, { path: '/eunnote/shuji/socket.io', transports: ['websocket'], reconnection: false, timeout: 1500 });
-      anonymous.once('connect', () => { anonymous.close(); resolve(); });
-      anonymous.once('connect_error', error => { anonymous.close(); reject(error); });
-    }));
-    socket = io(new URL(base).origin, { path: '/eunnote/shuji/socket.io', transports: ['websocket'], extraHeaders: { Cookie: cookie, Origin: new URL(base).origin }, auth: { functionKey: 'session' }, reconnection: false, timeout: 3000 });
-    await new Promise((resolve, reject) => { socket.once('connect', resolve); socket.once('connect_error', reject); });
-    const pair = await new Promise(resolve => socket.emit('pair:state', {}, resolve));
-    assert.equal(pair.ok, true, 'gateway session grants private game access without exposing the master key');
-    const disconnected = new Promise(resolve => socket.once('disconnect', resolve));
+    const direct = await fetch(`http://127.0.0.1:${gamePort}/api/account`, { headers: bearer });
+    assert.equal(direct.status, 401, 'direct backend requires the gateway');
+    const landing = await fetch(base + '/shuji/', { redirect: 'manual' });
+    assert.equal(landing.status, 200);
+    const html = await landing.text();
+    assert.match(html, /src="\/eunnote\/shuji\/account.js"/);
+    assert.doesNotMatch(html, /auth\/client/);
+    const gameApi = base + '/shuji/api';
+    const forged = { Cookie: cookie, 'X-EunNote-Shuji-Admin': '1', 'X-EunNote-Gateway-Key': key, ...bearer };
+    assert.deepEqual(await (await fetch(gameApi + '/account', { headers: forged })).json(), { user: null, admin: false });
+    assert.equal((await fetch(gameApi + '/admin/invitations', { headers: forged })).status, 403);
+    const origin = new URL(base).origin;
+    const connect = (Cookie) => io(origin, { path: '/eunnote/shuji/socket.io', transports: ['websocket'],
+      extraHeaders: { Cookie, Origin: origin }, reconnection: false, timeout: 3000 });
+    const joined = candidate => new Promise((resolve, reject) => {
+      candidate.once('connect', resolve);
+      candidate.once('connect_error', reject);
+    });
+    const noteOnly = connect(cookie);
+    try { await assert.rejects(joined(noteOnly), /登录/); } finally { noteOnly.close(); }
+    const credentials = { token: grant, password: randomBytes(16).toString('hex') };
+    const registration = await fetch(gameApi + '/account/register', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify(credentials)
+    });
+    assert.equal(registration.status, 200);
+    const setCookie = registration.headers.get('set-cookie');
+    assert.match(setCookie, /Path=\/eunnote\/shuji\/;/);
+    assert.match(setCookie, /HttpOnly/);
+    assert.match(setCookie, /Secure/);
+    const gameCookie = setCookie.split(';')[0];
+    const playerHeaders = { Cookie: gameCookie };
+    for (const route of ['/notion/api/state', '/api/text']) {
+      assert.equal((await fetch(base + route, { headers: playerHeaders })).status, 401);
+    }
+    assert.equal((await fetch(gameApi + '/admin/invitations', { headers: playerHeaders })).status, 200);
+    socket = connect(gameCookie);
+    await joined(socket);
     assert.equal((await fetch(base + '/auth/logout', { method: 'POST', headers })).status, 200);
-    await disconnected;
     assert.equal((await fetch(base + '/api/text', { headers })).status, 401, 'logged-out cookies cannot be replayed');
+    const identity = await socket.timeout(3000).emitWithAck('account:get', {});
+    assert.equal(identity.user.username, 'testOwner', 'private logout leaves the game independent');
+    const disconnected = new Promise(resolve => socket.once('disconnect', resolve));
+    const exit = await fetch(gameApi + '/account/logout', {
+      method: 'POST', headers: { ...playerHeaders, 'Content-Type': 'application/json' }, body: '{}'
+    });
+    assert.equal(exit.status, 200);
+    await disconnected;
+    assert.equal((await fetch(gameApi + '/admin/invitations', { headers: playerHeaders })).status, 403);
     const another = (await login(key)).headers.get('set-cookie').split(';')[0];
     await stop(gateway);
     await writeFile(join(directory, 'access-token'), randomBytes(24).toString('hex'), { mode: 0o600 });

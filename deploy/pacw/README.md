@@ -22,7 +22,7 @@ Do not run the older IP-only `deploy/install-https.sh` for this deployment.
 | Path on pacw | Purpose / access |
 | --- | --- |
 | `/srv/eunnote/current` | Git checkout owned by `litrehinn`, readable by `eunnote` |
-| `/opt/eunnote-node/bin/node` | Root-managed Node.js 20+ runtime |
+| `/opt/eunnote-node/bin/node` | Root-managed Node.js 24+ runtime with `node:sqlite` |
 | `current/clipboard/data`, `current/shuji/data` | Only these two directory roots: `eunnote:litrehinn` 0750 |
 | `current/clipboard/data/.gitkeep`, `current/shuji/data/.gitkeep` | Tracked empty placeholders: `eunnote:litrehinn` 0640 |
 | All other data files and descendant directories | Owned by `eunnote`; files 0600, directories 0700 |
@@ -171,5 +171,26 @@ type: the new GPU token must reach validation (400); an invalid token must get
 401. Confirm `gpu-machines.json` remains unchanged. Test a successful 202 report
 against a separate temporary `CLIPBOARD_STATE_DIR`, not production history.
 Inspect service status/journal, collector freshness and certificate renewal.
-The new hostname requires a fresh browser login and Shuji side selection;
-existing profiles and histories remain available.
+
+## Shuji accounts
+
+Public links point to `https://note.euntilofy.top/shuji/`. Check that a new
+visitor gets the game login with no Note redirect and that the private Note API
+still returns 401. Shuji verifies its own session on the socket and game actions.
+On first installation, create the owner's single-use registration token over
+SSH. Run the following commands in a private shell on the server.
+
+```bash
+cd /srv/eunnote/current
+umask 077
+owner_file=$(mktemp /srv/eunnote/backups/owner-activation.XXXXXXXX)
+sudo -n -u eunnote /opt/eunnote-node/bin/node shuji/bootstrap-owner.js EunTilofy > "$owner_file"
+```
+
+Deliver `https://note.euntilofy.top/shuji/#invite=TOKEN` privately to the owner
+with TOKEN replaced by the file contents. Discard the temporary file after use.
+The owner can regenerate an unused activation this way until registration.
+Once registered, the owner manages invitations and legacy imports in the game.
+Keep `shuji/data/pair.json` as the original archive. Include
+`shuji/data/accounts.sqlite` in every stopped-service backup. See
+[数迹](../../shuji/README.md) for game data and session lifetimes.

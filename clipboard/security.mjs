@@ -103,9 +103,5 @@ export function createSecurity({ dataDir, token, origin = '', behindProxy = fals
     res.setHeader('Set-Cookie', basePath ? [cookie, 'note_session=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0'] : cookie);
     return id;
   }
-  function socketSession(req) {
-    const id = cookieId(req);
-    return id && sessions.get(id) > Date.now() ? { id, expires: sessions.get(id) } : null;
-  }
-  return { authenticated, check, clientIp, login, logout, socketSession, publicOrigin };
+  return { authenticated, check, clientIp, login, logout, publicOrigin };
 }

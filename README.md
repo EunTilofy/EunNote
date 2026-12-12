@@ -1,11 +1,11 @@
 # EunNote
 
-EunNote is the source tree for the private tools published through HTTPS:
+EunNote hosts the following tools at https://note.euntilofy.top/
 
-- `/eunnote/` — the launcher for all functions
-- `/eunnote/clipboard/` — the shared clipboard
-- `/eunnote/notion/` — the two-person note space and GPU monitor
-- `/eunnote/shuji/` — the 数迹 number game, proxied from its private local service
+- `/` — the private launcher
+- `/clipboard/` — the shared clipboard
+- `/notion/` — the two-person note space and GPU monitor
+- [`/shuji/`](https://note.euntilofy.top/shuji/) — 数迹, with its own login and player accounts
 
 ## Repository layout
 
@@ -25,7 +25,7 @@ contents. Only the placeholder files are committed.
 
 ## Requirements
 
-- Node.js 20 or newer
+- Node.js 24 or newer (includes `node:sqlite` for 数迹)
 - npm for installing 数迹 dependencies
 - Nginx, Certbot >=5.4, and systemd system services for HTTPS production hosting
 
@@ -61,7 +61,7 @@ certificate instructions below describe the original 243 host.
 See [`deploy/pacw/README.md`](deploy/pacw/README.md) for the systemd and Nginx
 templates, credential locations, migration checks, backups and maintenance.
 
-## Legacy IP deployment on 243
+## Legacy IP deployment on 243 (retired, for reference only)
 
 Public access is `https://123.59.6.243/eunnote/`, without an explicit port. Nginx serves
 HTTPS on 443 and redirects HTTP on 80; port 80 also serves the ACME certificate
@@ -99,11 +99,16 @@ or legacy proxy settings. Certificates and private keys remain in
 The login form exchanges the website access code for a random HttpOnly,
 Secure, SameSite=Strict cookie. Only session-token hashes are stored on disk.
 Sessions expire after 30 days, survive restarts, and are revoked on logout.
-Logout also disconnects authenticated game WebSockets. Rotating the access code
+Rotating the access code
 invalidates existing sessions. Closing the browser does not sign out. The long-lived code is no longer forwarded in
-navigation URLs or stored in a browser cookie. HTTP APIs and game transports
+navigation URLs or stored in a browser cookie. Private APIs and game actions
 require authentication; cross-origin requests, invalid host headers, excessive
 login attempts, oversized bodies and invalid image formats are rejected.
+
+The [数迹 login page](shuji/README.md) is public. Its owner creates single-use
+registration links for named players. Players return with their username and
+password. The game has a separate session scoped to `/shuji/`. Logging out of
+the game disconnects its sockets and leaves the private tools signed in.
 
 Read the access code from `clipboard/data/access-token` on a trusted device
 over SSH. It is separate from the Linux account password. Do not put it in
